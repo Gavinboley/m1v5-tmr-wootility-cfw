@@ -66,7 +66,10 @@ def test_load_and_generate_fun60pro_board(tmp_path: Path) -> None:
     m1v5_header = generate_board_files(REPO_ROOT / "boards" / "m1v5_tmr_2679.toml", tmp_path / "m1v5")
     m1v5_text = m1v5_header.read_text(encoding="utf-8")
     assert "#define CFW_USB_PID 0x1401U" in m1v5_text
-    assert "#define CFW_USB_FORCE_8K 1U" in m1v5_text
+    assert "#define CFW_USB_POLLING_RATE_HZ 8000U" in m1v5_text
+    assert "#define CFW_USB_FORCE_8K 0U" in m1v5_text
+    assert "#define CFW_HALL_FULL_TRAVEL_CMM 340U" in m1v5_text
+    assert "#define CFW_HALL_DEFAULT_SWITCH_TYPE 28U" in m1v5_text
     assert "#define CFW_WOOT_MATRIX_COLS 17U" in m1v5_text
 
     tables_text = (tmp_path / "cfw" / "board_tables.h").read_text(encoding="utf-8")

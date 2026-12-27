@@ -2593,8 +2593,13 @@ cfw_woot_status_t cfw_woot_handle_packet(cfw_woot_ctx_t *ctx, const uint8_t *req
     }
 
     case CFW_WOOT_CMD_GET_SENSOR_CONFIG_PROFILE: {
-        /* a0 == 1 為 getDefaultSensorConfigProfile（出廠 Lekker V1/V2 預設） */
-        const uint8_t default_sc_pb[6] = {0x12U, 0x02U, 0x08U, 0x00U, 0x18U, 0x01U};
+        /* a0 == 1 為 getDefaultSensorConfigProfile（依板級預設軸體：FUN60=Lekker 0, M1 V5 TMR=Astrolink 28） */
+#ifdef CFW_HALL_DEFAULT_SWITCH_TYPE
+        const uint8_t def_sw = (uint8_t)CFW_HALL_DEFAULT_SWITCH_TYPE;
+#else
+        const uint8_t def_sw = 0U;
+#endif
+        const uint8_t default_sc_pb[6] = {0x12U, 0x02U, 0x08U, def_sw, 0x18U, 0x01U};
         if (a0 == 0U && ctx->config != NULL && ctx->config->sensor_cfg_len > 0U &&
             ctx->config->sensor_cfg_len <= CFW_SENSOR_CFG_MAX) {
             return encode_reply(cmd, CFW_WOOT_WIRE_SUCCESS, ctx->config->sensor_cfg_pb,
@@ -3082,6 +3087,7 @@ cfw_woot_status_t cfw_woot_handle_packet(cfw_woot_ctx_t *ctx, const uint8_t *req
             return encode_reply(cmd, CFW_WOOT_WIRE_ERROR, NULL, 0U, resp, resp_cap, resp_len);
         }
         ctx->config->polling_rate_hz = hz;
+        ctx->config->usb_force_fs = (hz <= 1000U) ? 1U : 0U;
         if (a2 <= 3U) {
             ctx->config->adc_filter_shift = a2;
         }
@@ -3412,6 +3418,8 @@ cfw_woot_status_t cfw_woot_handle_output_packet(cfw_woot_ctx_t *ctx, const uint8
         if (ctx->config != NULL && pkt_len >= 10U) {
             const uint8_t *cfg_bytes = &pkt[3];
             uint8_t prev_gp = ctx->config->gamepad_mode;
+            uint8_t prev_fs = ctx->config->usb_force_fs;
+            uint16_t prev_hz = ctx->config->polling_rate_hz;
             ctx->config->usb_nkro_enable = ((cfg_bytes[0] & (1U << 4)) == 0U) ? 1U : 0U;
             uint8_t usb_mode = (uint8_t)((cfg_bytes[6] >> 1) & 0x03U);
             ctx->config->gamepad_mode = (usb_mode == 2U) ? 0U : (uint8_t)(usb_mode + 1U);
@@ -3422,16 +3430,23 @@ cfw_woot_status_t cfw_woot_handle_output_packet(cfw_woot_ctx_t *ctx, const uint8
 #else
             ctx->config->usb_force_fs = ((cfg_bytes[0] & (1U << 3)) != 0U) ? 1U : 0U;
             uint8_t gp_poll = (uint8_t)((cfg_bytes[6] >> 3) & 0x03U);
-            /* 僅在使用者顯式啟用 USB Force-FS 或 4ms 相容輪詢時降速，避免 Two HE 等 1kHz
-             * 模擬 PID 儲存裝置設定時意外把 8000 Hz 高速輪詢覆寫回 1000 Hz */
+#if defined(CFW_BOARD_USB_HIGH_SPEED) && CFW_BOARD_USB_HIGH_SPEED
+            /* Wootility 80HE Keyboard Settings Polling Rate (8000 Hz <-> 1000 Hz) maps directly
+             * to byte 0 bit 3 (usbForceFullSpeed): 0 -> 8000 Hz (bInterval=1), 1 -> 1000 Hz (bInterval=4).
+             * Also stays 8000 Hz on Two HE (which always sends ForceFS=0). */
+            (void)gp_poll;
+            ctx->config->polling_rate_hz = (ctx->config->usb_force_fs != 0U) ? 1000U : 8000U;
+#else
             if (ctx->config->usb_force_fs != 0U || gp_poll == 0U) {
                 ctx->config->polling_rate_hz = 1000U;
             } else if (gp_poll >= 2U) {
                 ctx->config->polling_rate_hz = 8000U;
             }
 #endif
-            if (ctx->config->gamepad_mode != prev_gp) {
-                /* Gamepad 模式變更（含關閉手把）時同步排程 USB 重新列舉以切換 PID 與 IF0 描述子 */
+#endif
+            if (ctx->config->gamepad_mode != prev_gp || ctx->config->usb_force_fs != prev_fs ||
+                ctx->config->polling_rate_hz != prev_hz) {
+                /* Gamepad 模式或輪詢率變更時同步排程 USB 重新列舉以套用新 PID / bInterval */
                 ctx->soft_reset_requested = true;
             }
             ctx->config_dirty = true;

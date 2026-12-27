@@ -32,7 +32,8 @@ calibration_sector_addr = 0x08032000
 # Emulates Wooting 80HE ARM (PID 0x1400 Xbox / 0x1401 Classic / 0x1402 NoGamepad, requiresVerification=false)
 # -> Native Wootility 8000 Hz (0.125 ms) High-Speed toggle (supportsUSBHighSpeed=true)
 # -> Native 6x17 TKL/75% layout (all 82 keys mapped with zero phantom numpad!) + 4 RGB layers
-# Underlying USB transport is unconditionally locked to USB 2.0 High-Speed 480 Mbps 8000 Hz (125 us).
+# Underlying USB transport defaults to USB 2.0 High-Speed 480 Mbps 8000 Hz (125 us),
+# and supports Wootility Settings -> Polling Rate (8000 Hz / 1000 Hz via ForceFS).
 vid = 0x31E3
 pid = 0x1401
 bcd_device = 0x0260
@@ -40,7 +41,7 @@ manufacturer = "Wooting"
 product = "Wooting 80HE (M1 V5 TMR CFW)"
 serial_default = "A02B2401M1V5H26790"
 polling_rate_hz = 8000
-force_8k = true
+force_8k = false
 
 [matrix]
 cols = 15
@@ -120,7 +121,8 @@ wooting_col = [
 [hall]
 # Verified on live 2679 TMR: pressing key decreases ADC count (travel = baseline - raw)
 press_decreases = true
-full_travel_cmm = 350       # MonsGeek TMR switches (AstroLink/Magnetic 3.50 mm full travel)
+full_travel_cmm = 340       # Stock Akko AstroLink Magnetic TMR switches (exact 3.40 mm total travel)
+default_switch_type = 28    # Wootility SwitchType 28 = Akko Astrolink (68 x 0.05 mm = 3.40 mm)
 assumed_span = 550          # Fallback span if factory cal (0x08032000) absent
 noise_band = 12             # Tighter TMR noise floor (lower drift than Hall)
 default_actuation_cmm = 150 # Safe 1.50 mm typing default (Wootility can tune down to 0.10 mm)

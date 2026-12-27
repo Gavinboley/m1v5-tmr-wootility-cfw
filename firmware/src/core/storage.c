@@ -129,15 +129,19 @@ void cfw_config_load_defaults(cfw_config_blob_t *cfg) {
     cfg->rgb_dim_mins = 5U;
     cfg->rgb_off_mins = 10U;
     cfg->rgb_sleep_turn_off = 0U;
+#ifdef CFW_HALL_DEFAULT_SWITCH_TYPE
+    cfg->switch_type = (uint8_t)CFW_HALL_DEFAULT_SWITCH_TYPE;
+#else
     cfg->switch_type = 0U;
+#endif
 
     static const uint8_t k_default_gs[8] = {0x0AU, 0x04U, 0x08U, 0x05U, 0x10U, 0x0AU, 0x10U, 0x00U};
     memcpy(cfg->global_settings_pb, k_default_gs, sizeof(k_default_gs));
     cfg->global_settings_len = (uint8_t)sizeof(k_default_gs);
 
-    static const uint8_t k_default_sc[6] = {0x12U, 0x02U, 0x08U, 0x00U, 0x18U, 0x01U};
-    memcpy(cfg->sensor_cfg_pb, k_default_sc, sizeof(k_default_sc));
-    cfg->sensor_cfg_len = (uint16_t)sizeof(k_default_sc);
+    const uint8_t default_sc[6] = {0x12U, 0x02U, 0x08U, cfg->switch_type, 0x18U, 0x01U};
+    memcpy(cfg->sensor_cfg_pb, default_sc, sizeof(default_sc));
+    cfg->sensor_cfg_len = (uint16_t)sizeof(default_sc);
 
     for (uint32_t p = 0U; p < CFW_MAX_PROFILES; ++p) {
         cfw_user_profile_load_defaults(&cfg->profiles[p], p, false);

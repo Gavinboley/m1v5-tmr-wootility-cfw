@@ -84,6 +84,7 @@ def render_board_header(config: dict[str, Any], source_name: str) -> str:
     woot_row_offset = int(matrix.get("woot_row_offset", 1))
     serial_default = str(usb.get("serial_default", "A02B2401W001H00001"))
     force_8k = 1 if bool(usb.get("force_8k", False)) else 0
+    default_switch_type = int(hall.get("default_switch_type", 0))
     top_dz = int(hall.get("default_top_deadzone_cmm", 10))
     bottom_dz = int(hall.get("default_bottom_deadzone_cmm", 20))
 
@@ -135,6 +136,7 @@ def render_board_header(config: dict[str, Any], source_name: str) -> str:
         "/* 磁軸行程與觸發預設參數（單位：0.01 mm） */",
         f"#define CFW_HALL_PRESS_DECREASES {press_decreases}U",
         f"#define CFW_HALL_FULL_TRAVEL_CMM {int(hall['full_travel_cmm'])}U",
+        f"#define CFW_HALL_DEFAULT_SWITCH_TYPE {default_switch_type}U",
         f"#define CFW_HALL_ASSUMED_SPAN {int(hall['assumed_span'])}U",
         f"#define CFW_HALL_NOISE_BAND {int(hall['noise_band'])}U",
         f"#define CFW_HALL_DEFAULT_ACTUATION_CMM {int(hall['default_actuation_cmm'])}U",

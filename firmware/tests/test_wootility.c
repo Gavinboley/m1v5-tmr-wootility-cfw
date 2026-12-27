@@ -1655,6 +1655,34 @@ static void test_woot_gamepad_disable_soft_reset_and_force_8k(void) {
     CFW_ASSERT_EQ_UINT(8000U, cfg.polling_rate_hz);
     CFW_ASSERT_EQ_UINT(1U, cfg.hs_mode);
     CFW_ASSERT_EQ_UINT(0U, cfg.usb_force_fs);
+#else
+    /* ForceFS=1 -> 1000 Hz (bInterval=4) */
+    CFW_ASSERT_EQ_UINT(1U, cfg.usb_force_fs);
+    CFW_ASSERT_EQ_UINT(1000U, cfg.polling_rate_hz);
+    CFW_ASSERT_EQ_UINT(4U, cfw_usb_polling_to_hs_binterval(cfg.polling_rate_hz));
+
+    /* 再由 Wootility Settings 切回 8000 Hz (ForceFS=0, 即使 Gamepad=NoGamepad & gp_poll=1) */
+    ctx.soft_reset_requested = false;
+    const uint8_t out_8k[] = {
+        1U,
+        CFW_WOOT_MAGIC_0,
+        CFW_WOOT_MAGIC_1,
+        0x07U,
+        0x00U, /* byte 0: bit3=ForceFS=0 (8000 Hz), bit4=0 (NKRO) */
+        0x00U,
+        0x00U,
+        0x00U,
+        0x11U,
+        0x00U,
+        (uint8_t)((2U << 1) | (1U << 3)), /* byte 6: usb_mode=2 (NoGamepad), gp_poll=1 */
+    };
+    CFW_ASSERT_EQ_INT(CFW_WOOT_OK,
+                      cfw_woot_handle_output_packet(&ctx, out_8k, sizeof(out_8k), resp,
+                                                    sizeof(resp), &resp_len));
+    CFW_ASSERT_EQ_UINT(0U, cfg.usb_force_fs);
+    CFW_ASSERT_EQ_UINT(8000U, cfg.polling_rate_hz);
+    CFW_ASSERT_EQ_UINT(1U, cfw_usb_polling_to_hs_binterval(cfg.polling_rate_hz));
+    CFW_ASSERT_TRUE(ctx.soft_reset_requested);
 #endif
 
     /* Wootility 緊接送出 SOFT_RESET (cmd 25)：絕不可清除 save_requested 或觸發 reload_requested */

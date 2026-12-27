@@ -1254,8 +1254,14 @@ def main() -> None:
 
     port = getattr(args, "port", 8765)
     no_browser = getattr(args, "no_browser", False)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(client))
     url = f"http://127.0.0.1:{port}/"
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(client))
+    except OSError:
+        # Already running on this port — just open the UI and exit cleanly
+        if not no_browser:
+            webbrowser.open(url)
+        return
     print(f"M1 V5 TMR CFW Control Panel running at {url} (Ctrl+C to stop)")
     if not no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

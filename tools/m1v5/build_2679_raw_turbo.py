@@ -18,8 +18,10 @@ Patches applied to verified stock firmware_2679_v402.bin (120,960 bytes):
 Preserves 100% of stock features (wireless 2.4G/BT, rotary knob, RGB, MonsGeek App
 protocol, calibration, Snap Tap, DKS, Mod-Tap, profiles) and identical binary size.
 """
+import argparse
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -27,12 +29,43 @@ from pathlib import Path
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 
 BASE = 0x08005000
-STOCK_PATH = Path("/mnt/c/Users/FSOS/Tools/MonsGeek/firmware/stock_2679_v402/firmware_2679_v402.bin")
-OUT_PATH = Path("/mnt/c/Users/FSOS/Tools/MonsGeek/firmware/stage1_2679_raw_turbo/firmware_2679_v402_RAW_TURBO.bin")
-TOOLCHAIN = Path.home() / ".local/arm-toolchain/bin"
-AS = TOOLCHAIN / "arm-none-eabi-as"
-LD = TOOLCHAIN / "arm-none-eabi-ld"
-OBJCOPY = TOOLCHAIN / "arm-none-eabi-objcopy"
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+
+
+def _default_stock_path() -> Path:
+    for p in (
+        REPO_ROOT / "releases" / "firmware_2679_v402.bin",
+        Path("/mnt/c/Users/FSOS/Tools/MonsGeek/firmware/stock_2679_v402/firmware_2679_v402.bin"),
+    ):
+        if p.exists():
+            return p
+    return REPO_ROOT / "releases" / "firmware_2679_v402.bin"
+
+
+def _default_out_path() -> Path:
+    if (REPO_ROOT / "releases").is_dir():
+        return REPO_ROOT / "releases" / "firmware_2679_v402_RAW_TURBO.bin"
+    return SCRIPT_DIR / "firmware_2679_v402_RAW_TURBO.bin"
+
+
+def _resolve_tool(name: str, toolchain_dir: Path | None) -> str:
+    if toolchain_dir:
+        cand = toolchain_dir / name
+        if cand.exists():
+            return str(cand)
+    local_cand = Path.home() / ".local/arm-toolchain/bin" / name
+    if local_cand.exists():
+        return str(local_cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(f"{name} not found in ~/.local/arm-toolchain/bin or PATH")
+
+
+AS = ""
+LD = ""
+OBJCOPY = ""
 
 # Adaptive deadband threshold in 12-bit ADC counts (~0.02 mm on TMR sensor)
 RAW_THRESHOLD = 4
@@ -201,9 +234,20 @@ def run_unit_tests():
 
 
 def main():
+    global AS, LD, OBJCOPY
+    ap = argparse.ArgumentParser(description="Build Stage 1 Raw Turbo firmware from stock MonsGeek M1 V5 TMR v402")
+    ap.add_argument("--stock", type=Path, default=_default_stock_path(), help="Path to stock firmware_2679_v402.bin")
+    ap.add_argument("--out", type=Path, default=_default_out_path(), help="Output path for firmware_2679_v402_RAW_TURBO.bin")
+    ap.add_argument("--toolchain", type=Path, default=None, help="Directory containing arm-none-eabi-as/ld/objcopy")
+    args = ap.parse_args()
+
+    AS = _resolve_tool("arm-none-eabi-as", args.toolchain)
+    LD = _resolve_tool("arm-none-eabi-ld", args.toolchain)
+    OBJCOPY = _resolve_tool("arm-none-eabi-objcopy", args.toolchain)
+
     run_unit_tests()
 
-    fw = bytearray(STOCK_PATH.read_bytes())
+    fw = bytearray(args.stock.read_bytes())
     assert len(fw) == 120960, f"Unexpected stock size: {len(fw)}"
     assert fw[:16] == b"AT32F405 8KMKB  ", "Invalid chip ID header"
 
@@ -255,13 +299,13 @@ def main():
         print(f"  0x{ins.address:08X}: {ins.bytes.hex():8s}  {ins.mnemonic} {ins.op_str}")
 
     # Write output
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_bytes(fw)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(fw)
 
     sp, reset = struct.unpack_from("<II", fw, 0x200)
     csum = sum(fw)
     sha = hashlib.sha256(fw).hexdigest()
-    print(f"\n[BUILT] {OUT_PATH}")
+    print(f"\n[BUILT] {args.out}")
     print(f"  Size     : {len(fw)} bytes ({len(fw)//64} chunks)")
     print(f"  SP/Reset : 0x{sp:08X} / 0x{reset:08X}")
     print(f"  Checksum : 0x{csum:08X} (24-bit 0x{csum & 0xFFFFFF:06X})")

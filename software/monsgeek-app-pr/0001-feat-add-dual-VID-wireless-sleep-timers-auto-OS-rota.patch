@@ -1,0 +1,930 @@
+From b7617f3ec6a293507ddd6ab82f448fb128d4d74d Mon Sep 17 00:00:00 2001
+From: Gavin Boley <89856082+Gavinboley@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:05:16 -0600
+Subject: [PATCH 1/2] feat: add dual-VID, wireless sleep timers, auto-OS,
+ rotary knob remap, and polling jitter stats
+
+Broadly improves hardware coverage and diagnostics across MonsGeek / Akko keyboards:
+- Dual USB VID support (0x3151 + 0x38EE) for HID enumeration and Raw Input capture
+- Wireless sleep timer controls (0x11 / 0x91) for 2.4 GHz & Bluetooth idle and deep sleep
+- OS auto-detect toggle (0x17 / 0x97) in Settings
+- Rotary knob & extra non-layout matrix slot remapping in Remap view, labeled by default action bytes across all 52 models in monsgeek.json
+- Raw Input latency & jitter telemetry in Polling Rate Test (min / median / p95 / p99 / max / RMS jitter / same-report %)
+- Verified with 45/45 unit tests passing and zero new clippy warnings
+---
+ src/app.rs           |  55 +++++++++++++-
+ src/app/tools.rs     |  10 ++-
+ src/devices.rs       |  63 ++++++++++++++++
+ src/polling.rs       |  68 ++++++++++++++++-
+ src/protocol/hid.rs  |  12 +--
+ src/protocol/mock.rs |  27 ++++++-
+ src/protocol/mod.rs  |  83 +++++++++++++++++++++
+ src/ui/mod.rs        | 172 ++++++++++++++++++++++++++++++++++++++++++-
+ src/ui/tester.rs     |  21 ++++++
+ src/win.rs           |  35 ++++-----
+ 10 files changed, 512 insertions(+), 34 deletions(-)
+
+diff --git a/src/app.rs b/src/app.rs
+index 6959f28..cb92202 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -19,7 +19,7 @@ use crate::protocol::worker::KeyboardWorker;
+ use crate::protocol::macros::Macro;
+ use crate::protocol::{
+     fn_system, ColorModes, DeviceInfo, KbOptions, KeyAction, KeyHe, KeyboardClient, Lighting,
+-    VendorEvent,
++    SleepTimes, VendorEvent,
+ };
+ use crate::theme::Theme;
+ use anyhow::{anyhow, Result};
+@@ -152,6 +152,8 @@ pub struct Device {
+     pub name: String,
+     pub profile: u8,
+     pub options: KbOptions,
++    pub sleep_times: Option<SleepTimes>,
++    pub auto_os: Option<bool>,
+     pub debounce: u8,
+     /// None when the firmware fixes the polling rate.
+     pub report_rate: Option<u32>,
+@@ -1085,6 +1087,41 @@ impl AppView {
+         );
+     }
+ 
++    pub fn edit_sleep_times(&mut self, f: impl FnOnce(&mut SleepTimes), cx: &mut Context<Self>) {
++        if self.transitioning {
++            return;
++        }
++        let Some(s) = self.device.as_mut().and_then(|d| d.sleep_times.as_mut()) else {
++            return;
++        };
++        f(s);
++        let updated = *s;
++        self.run_reverting(
++            cx,
++            "Saving sleep timers",
++            move |kb| kb.set_sleep_times(&updated),
++            |_, _, _| {},
++            |s, cx| s.reread_settings(cx),
++        );
++    }
++
++    pub fn set_auto_os(&mut self, enabled: bool, cx: &mut Context<Self>) {
++        if self.transitioning {
++            return;
++        }
++        let Some(d) = self.device.as_mut() else {
++            return;
++        };
++        d.auto_os = Some(enabled);
++        self.run_reverting(
++            cx,
++            "Saving OS auto-detect",
++            move |kb| kb.set_auto_os(enabled),
++            |_, _, _| {},
++            |s, cx| s.reread_settings(cx),
++        );
++    }
++
+     /// Reads options, debounce and polling rate back after a failed write, so the pages show
+     /// what the keyboard really holds.
+     pub(crate) fn reread_settings(&mut self, cx: &mut Context<Self>) {
+@@ -1094,15 +1131,23 @@ impl AppView {
+             "Reading settings",
+             move |kb| {
+                 let r = if rate { Some(kb.get_report_rate()?) } else { None };
+-                Ok((kb.get_options()?, kb.get_debounce()?, r))
++                let sleep_times = kb.get_sleep_times().ok();
++                let auto_os = kb.get_auto_os().ok();
++                Ok((kb.get_options()?, kb.get_debounce()?, r, sleep_times, auto_os))
+             },
+-            |s, (o, debounce, rate), cx| {
++            |s, (o, debounce, rate, sleep_times, auto_os), cx| {
+                 if let Some(d) = s.device.as_mut() {
+                     d.options = o;
+                     d.debounce = debounce;
+                     if rate.is_some() {
+                         d.report_rate = rate;
+                     }
++                    if sleep_times.is_some() {
++                        d.sleep_times = sleep_times;
++                    }
++                    if auto_os.is_some() {
++                        d.auto_os = auto_os;
++                    }
+                 }
+                 cx.notify();
+             },
+@@ -1402,6 +1447,8 @@ fn load(demo: bool) -> Result<(Device, Option<async_channel::Receiver<VendorEven
+     } else {
+         None
+     };
++    let sleep_times = kb.get_sleep_times().ok();
++    let auto_os = kb.get_auto_os().ok();
+     let defaults = def.default_actions();
+     let layout = devices::build_layout(&defaults);
+     let name = if demo {
+@@ -1422,6 +1469,8 @@ fn load(demo: bool) -> Result<(Device, Option<async_channel::Receiver<VendorEven
+         notify_error,
+         profile: 0,
+         options: fresh.options,
++        sleep_times,
++        auto_os,
+         debounce: 0,
+         report_rate,
+         macros: HashMap::new(),
+diff --git a/src/app/tools.rs b/src/app/tools.rs
+index 552c2d7..64b8542 100644
+--- a/src/app/tools.rs
++++ b/src/app/tools.rs
+@@ -442,10 +442,14 @@ impl AppView {
+         self.tools.poll_ready = false;
+         self.tools.poll_gen += 1;
+         let gen = self.tools.poll_gen;
+-        // Only the MonsGeek keyboard (VID 0x3151); the demo has none, so it listens to every keyboard.
+-        let filter = (!self.demo).then_some("VID_3151");
++        // Only supported MonsGeek/Akko keyboards (VID 0x3151 & 0x38EE); demo listens to every keyboard.
++        let filters: &[&str] = if self.demo {
++            &[]
++        } else {
++            &["VID_3151", "VID_38EE"]
++        };
+         let (tx, rx) = async_channel::unbounded();
+-        self.tools.capture = Some(RawCapture::start(filter, tx));
++        self.tools.capture = Some(RawCapture::start(filters, tx));
+         cx.spawn(async move |this, cx| {
+             while let Ok(first) = rx.recv().await {
+                 // Take everything already queued so a burst costs one redraw.
+diff --git a/src/devices.rs b/src/devices.rs
+index 0378f68..c829215 100644
+--- a/src/devices.rs
++++ b/src/devices.rs
+@@ -322,6 +322,20 @@ pub fn build_layout(base: &[KeyAction]) -> Layout {
+     }
+ }
+ 
++/// Human-readable label for an active non-layout matrix slot (rotary knob turns, knob press,
++/// alternate knob brightness controls, or other firmware controls), matched by default action
++/// bytes so it stays accurate across all MonsGeek / Akko board matrices.
++pub fn extra_slot_label(slot: usize, action: &KeyAction) -> String {
++    match *action {
++        [3, 0, 0xEA, 0] => "Knob Vol-".to_string(),
++        [3, 0, 0xE9, 0] => "Knob Vol+".to_string(),
++        [10, 14, 0, 0] => "Knob Press".to_string(),
++        [13, 2, 2, 0] => "Knob Alt (Bright-)".to_string(),
++        [13, 2, 1, 0] => "Knob Alt (Bright+)".to_string(),
++        _ => format!("Extra #{slot} ({})", crate::keycodes::action_label(action)),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -354,4 +368,53 @@ mod tests {
+         let c = d.color_modes.unwrap();
+         assert_eq!((c.rainbow, c.fixed), (7, 8));
+     }
++
++    #[test]
++    fn extra_slot_labels_match_by_action_across_all_boards() {
++        use std::collections::HashSet;
++
++        assert_eq!(extra_slot_label(90, &[3, 0, 0xEA, 0]), "Knob Vol-");
++        assert_eq!(extra_slot_label(90, &[3, 0, 0xE9, 0]), "Knob Vol+");
++        assert_eq!(extra_slot_label(92, &[10, 14, 0, 0]), "Knob Press");
++        assert_eq!(extra_slot_label(96, &[13, 2, 2, 0]), "Knob Alt (Bright-)");
++        assert_eq!(extra_slot_label(97, &[13, 2, 1, 0]), "Knob Alt (Bright+)");
++
++        let m1 = find(2679).expect("M1 V5 TMR 2679 present");
++        let defaults = m1.default_actions();
++        let layout_idx: HashSet<usize> = build_layout(&defaults)
++            .keys
++            .into_iter()
++            .map(|k| k.index)
++            .collect();
++        let extras: Vec<(usize, String)> = defaults
++            .iter()
++            .enumerate()
++            .filter(|(i, a)| a.iter().any(|&v| v != 0) && !layout_idx.contains(i))
++            .map(|(i, a)| (i, extra_slot_label(i, a)))
++            .collect();
++        assert_eq!(
++            extras,
++            vec![
++                (90, "Knob Vol-".to_string()),
++                (91, "Knob Vol+".to_string()),
++                (92, "Knob Press".to_string()),
++                (96, "Knob Alt (Bright-)".to_string()),
++                (97, "Knob Alt (Bright+)".to_string()),
++            ]
++        );
++
++        for dev in all() {
++            let dfl = dev.default_actions();
++            let lidx: HashSet<usize> = build_layout(&dfl)
++                .keys
++                .into_iter()
++                .map(|k| k.index)
++                .collect();
++            for (i, a) in dfl.iter().enumerate() {
++                if a.iter().any(|&v| v != 0) && !lidx.contains(&i) {
++                    assert!(!extra_slot_label(i, a).is_empty());
++                }
++            }
++        }
++    }
+ }
+diff --git a/src/polling.rs b/src/polling.rs
+index 0968eb0..530596f 100644
+--- a/src/polling.rs
++++ b/src/polling.rs
+@@ -21,6 +21,28 @@ pub struct PollEstimate {
+     pub evidence: usize,
+     /// Count of short gaps per 62.5 µs bin, from 0 to 2 ms.
+     pub histogram: Vec<u32>,
++    /// Fastest observed inter-report gap in µs.
++    pub min_us: Option<f64>,
++    /// Median inter-report gap around the detected interval (or across all <20 ms gaps) in µs.
++    pub median_us: Option<f64>,
++    /// 95th percentile inter-report gap within the burst cluster in µs.
++    pub p95_us: Option<f64>,
++    /// 99th percentile inter-report gap within the burst cluster in µs.
++    pub p99_us: Option<f64>,
++    /// Maximum inter-report gap within the burst cluster in µs.
++    pub max_us: Option<f64>,
++    /// RMS timing jitter around the median interval in µs.
++    pub jitter_us: Option<f64>,
++    /// Percentage of raw key changes batched into the same USB report.
++    pub same_report_pct: f64,
++}
++
++fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
++    if sorted.is_empty() {
++        return None;
++    }
++    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
++    sorted.get(idx).copied()
+ }
+ 
+ pub fn estimate(times: &[f64]) -> PollEstimate {
+@@ -46,6 +68,7 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
+     }
+     let mut hz = None;
+     let mut measured_hz = None;
++    let mut cluster: Vec<f64> = Vec::new();
+     for &rate in &REPORT_RATES {
+         let period = 1e6 / rate as f64;
+         let too_close = gaps.iter().filter(|&&g| g < period * 0.8).count();
+@@ -58,9 +81,38 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
+             near.sort_by(f64::total_cmp);
+             hz = Some(rate);
+             measured_hz = Some((1e6 / near[near.len() / 2]).round() as u32);
++            cluster = near;
+             break;
+         }
+     }
++    let stats_src: Vec<f64> = if !cluster.is_empty() {
++        cluster
++    } else {
++        let mut all = gaps.clone();
++        all.sort_by(f64::total_cmp);
++        all
++    };
++    let min_us = stats_src.first().copied();
++    let median_us = percentile(&stats_src, 0.50);
++    let p95_us = percentile(&stats_src, 0.95);
++    let p99_us = percentile(&stats_src, 0.99);
++    let max_us = stats_src.last().copied();
++    let jitter_us = median_us.map(|med| {
++        let mse = stats_src
++            .iter()
++            .map(|&g| {
++                let d = g - med;
++                d * d
++            })
++            .sum::<f64>()
++            / stats_src.len().max(1) as f64;
++        mse.sqrt()
++    });
++    let same_report_pct = if sorted.is_empty() {
++        0.0
++    } else {
++        100.0 * (sorted.len().saturating_sub(reports.len())) as f64 / sorted.len() as f64
++    };
+     PollEstimate {
+         hz,
+         measured_hz,
+@@ -68,6 +120,13 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
+         reports: reports.len(),
+         evidence: gaps.len(),
+         histogram,
++        min_us,
++        median_us,
++        p95_us,
++        p99_us,
++        max_us,
++        jitter_us,
++        same_report_pct,
+     }
+ }
+ 
+@@ -95,7 +154,14 @@ mod tests {
+         assert_eq!(e.hz, Some(1000));
+         assert_eq!(e.measured_hz, Some(1000));
+         assert_eq!(e.reports, 40);
+-        assert_eq!(estimate(&bursts(125.0)).hz, Some(8000));
++        assert_eq!(e.min_us, Some(1000.0));
++        assert_eq!(e.median_us, Some(1000.0));
++        assert_eq!(e.jitter_us, Some(0.0));
++        assert!((e.same_report_pct - 50.0).abs() < 0.01);
++        let e8 = estimate(&bursts(125.0));
++        assert_eq!(e8.hz, Some(8000));
++        assert_eq!(e8.median_us, Some(125.0));
++        assert_eq!(e8.p99_us, Some(125.0));
+         assert_eq!(estimate(&[1.0, 5.0]).hz, None);
+     }
+ }
+diff --git a/src/protocol/hid.rs b/src/protocol/hid.rs
+index b9ea8c4..775a472 100644
+--- a/src/protocol/hid.rs
++++ b/src/protocol/hid.rs
+@@ -1,8 +1,8 @@
+ //! Real keyboards over hidapi: the config collection (feature reports) and the notify collection (travel stream).
+ 
+ use super::{
+-    parse_travel_report, parse_vendor_report, Transport, VendorEvent, CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
+-    VENDOR_ID,
++    is_supported_vid, parse_travel_report, parse_vendor_report, Transport, VendorEvent,
++    CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
+ };
+ use anyhow::{anyhow, Context, Result};
+ use hidapi::{HidApi, HidDevice};
+@@ -23,17 +23,17 @@ pub fn keyboard_present(api: &mut HidApi) -> bool {
+     }
+     let found = api
+         .device_list()
+-        .any(|d| d.vendor_id() == VENDOR_ID && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
++        .any(|d| is_supported_vid(d.vendor_id()) && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
+     found
+ }
+ 
+ impl HidTransport {
+-    /// Open the first MonsGeek/Akko config collection (VID 0x3151, usage page 0xFFFF, usage 2).
++    /// Open the first MonsGeek/Akko config collection (VID 0x3151 / 0x38EE, usage page 0xFFFF, usage 2).
+     pub fn open(api: &HidApi) -> Result<Self> {
+         let info = api
+             .device_list()
+             .find(|d| {
+-                d.vendor_id() == VENDOR_ID
++                is_supported_vid(d.vendor_id())
+                     && d.usage_page() == CONFIG_USAGE_PAGE
+                     && d.usage() == CONFIG_USAGE
+             })
+@@ -108,7 +108,7 @@ impl TravelStream {
+         let info = api
+             .device_list()
+             .find(|d| {
+-                d.vendor_id() == VENDOR_ID
++                is_supported_vid(d.vendor_id())
+                     && d.usage_page() == CONFIG_USAGE_PAGE
+                     && d.usage() == NOTIFY_USAGE
+             })
+diff --git a/src/protocol/mock.rs b/src/protocol/mock.rs
+index 821167d..626e76d 100644
+--- a/src/protocol/mock.rs
++++ b/src/protocol/mock.rs
+@@ -1,6 +1,6 @@
+ //! An in-memory keyboard that speaks the same feature-report protocol, for demo mode and tests.
+ 
+-use super::{cmd, mag, Transport, MATRIX_KEYS, PAGE_SIZE, REPORT_SIZE};
++use super::{cmd, mag, SleepTimes, Transport, MATRIX_KEYS, PAGE_SIZE, REPORT_SIZE};
+ use crate::devices::DeviceDef;
+ use anyhow::Result;
+ use std::collections::HashMap;
+@@ -25,6 +25,8 @@ pub struct MockTransport {
+     profiles: Vec<Profile>,
+     fn_layers: [Vec<u8>; 2],
+     options: [u8; 5],
++    sleep_times: SleepTimes,
++    auto_os: bool,
+     debounce: u8,
+     report_rate: u8,
+     pictures: Vec<Vec<u8>>,
+@@ -95,6 +97,13 @@ impl MockTransport {
+             profiles,
+             fn_layers: [fn_default.clone(), fn_default],
+             options: [0, 1, 0, 0, 0],
++            sleep_times: SleepTimes {
++                bt_idle: 120,
++                rf_idle: 120,
++                bt_deep: 1380,
++                rf_deep: 480,
++            },
++            auto_os: false,
+             debounce: 0,
+             report_rate: 3,
+             pictures: vec![vec![0; 384]; 5],
+@@ -158,6 +167,22 @@ impl MockTransport {
+             cmd::SET_LEDPARAM => self.profiles[p].led.copy_from_slice(&d[1..8]),
+             cmd::GET_KBOPTION => r[1..6].copy_from_slice(&self.options),
+             cmd::SET_KBOPTION => self.options = [self.options[0], d[2], d[3], d[4], d[5]],
++            cmd::GET_SLEEPTIME => {
++                r[8..10].copy_from_slice(&self.sleep_times.bt_idle.to_le_bytes());
++                r[10..12].copy_from_slice(&self.sleep_times.rf_idle.to_le_bytes());
++                r[12..14].copy_from_slice(&self.sleep_times.bt_deep.to_le_bytes());
++                r[14..16].copy_from_slice(&self.sleep_times.rf_deep.to_le_bytes());
++            }
++            cmd::SET_SLEEPTIME => {
++                self.sleep_times = SleepTimes {
++                    bt_idle: u16::from_le_bytes([d[8], d[9]]),
++                    rf_idle: u16::from_le_bytes([d[10], d[11]]),
++                    bt_deep: u16::from_le_bytes([d[12], d[13]]),
++                    rf_deep: u16::from_le_bytes([d[14], d[15]]),
++                };
++            }
++            cmd::GET_AUTOOSEN => r[1] = self.auto_os as u8,
++            cmd::SET_AUTOOSEN => self.auto_os = d[1] != 0,
+             cmd::SET_RESET => {
+                 let fresh = Self::reset_from(self);
+                 *self = fresh;
+diff --git a/src/protocol/mod.rs b/src/protocol/mod.rs
+index 9257a9b..f275355 100644
+--- a/src/protocol/mod.rs
++++ b/src/protocol/mod.rs
+@@ -13,6 +13,12 @@ use std::thread::sleep;
+ use std::time::Duration;
+ 
+ pub const VENDOR_ID: u16 = 0x3151;
++/// Supported USB Vendor IDs (MonsGeek / Akko / RongYuan 0x3151 and newer Akko/MonsGeek 0x38EE).
++pub const VENDOR_IDS: [u16; 2] = [VENDOR_ID, 0x38EE];
++
++pub fn is_supported_vid(vid: u16) -> bool {
++    VENDOR_IDS.contains(&vid)
++}
+ pub const CONFIG_USAGE_PAGE: u16 = 0xffff;
+ pub const CONFIG_USAGE: u16 = 0x02;
+ /// The collection that carries notifications and the travel stream.
+@@ -32,6 +38,8 @@ pub mod cmd {
+     pub const SET_MACRO: u8 = 0x0b;
+     pub const SET_USERPIC: u8 = 0x0c;
+     pub const SET_FN: u8 = 0x10;
++    pub const SET_SLEEPTIME: u8 = 0x11;
++    pub const SET_AUTOOSEN: u8 = 0x17;
+     pub const SET_MAGNETISM_REPORT: u8 = 0x1b;
+     pub const SET_CALIBRATE_REST: u8 = 0x1c;
+     pub const SET_CALIBRATE_BOTTOM: u8 = 0x1e;
+@@ -46,6 +54,8 @@ pub mod cmd {
+     pub const GET_USERPIC: u8 = 0x8c;
+     pub const GET_USB_VERSION: u8 = 0x8f;
+     pub const GET_FN: u8 = 0x90;
++    pub const GET_SLEEPTIME: u8 = 0x91;
++    pub const GET_AUTOOSEN: u8 = 0x97;
+     pub const GET_MULTI_MAGNETISM: u8 = 0xe5;
+     pub const GET_FEATURE_LIST: u8 = 0xe6;
+ }
+@@ -166,6 +176,16 @@ pub struct KbOptions {
+     pub wasd_swap: bool,
+ }
+ 
++/// Wireless sleep timeouts in seconds (0 = never sleep).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct SleepTimes {
++    pub bt_idle: u16,
++    pub rf_idle: u16,
++    pub bt_deep: u16,
++    pub rf_deep: u16,
++}
++
+ pub type KeyAction = [u8; 4];
+ 
+ /// KBOPTION reports the OS as 0 win, 1 mac, 2 ios, 3 android; the Fn commands number them 0 win, 1 mac, 2 android, 3 ios.
+@@ -351,6 +371,45 @@ impl KeyboardClient {
+         self.write(&[f], Checksum::Bit7, SETTLE)
+     }
+ 
++    pub fn get_sleep_times(&mut self) -> Result<SleepTimes> {
++        let r = self.query(&[cmd::GET_SLEEPTIME])?;
++        if r.len() < 16 || r[0] != cmd::GET_SLEEPTIME {
++            bail!("Wireless sleep timeouts not supported");
++        }
++        Ok(SleepTimes {
++            bt_idle: u16::from_le_bytes([r[8], r[9]]),
++            rf_idle: u16::from_le_bytes([r[10], r[11]]),
++            bt_deep: u16::from_le_bytes([r[12], r[13]]),
++            rf_deep: u16::from_le_bytes([r[14], r[15]]),
++        })
++    }
++
++    pub fn set_sleep_times(&mut self, s: &SleepTimes) -> Result<()> {
++        let mut f = vec![0u8; 16];
++        f[0] = cmd::SET_SLEEPTIME;
++        f[8..10].copy_from_slice(&s.bt_idle.to_le_bytes());
++        f[10..12].copy_from_slice(&s.rf_idle.to_le_bytes());
++        f[12..14].copy_from_slice(&s.bt_deep.to_le_bytes());
++        f[14..16].copy_from_slice(&s.rf_deep.to_le_bytes());
++        self.write(&[f], Checksum::Bit7, SETTLE)
++    }
++
++    pub fn get_auto_os(&mut self) -> Result<bool> {
++        let r = self.query(&[cmd::GET_AUTOOSEN])?;
++        if r.len() < 2 || r[0] != cmd::GET_AUTOOSEN || r[1] > 1 {
++            bail!("OS auto-detect not supported");
++        }
++        Ok(r[1] != 0)
++    }
++
++    pub fn set_auto_os(&mut self, enabled: bool) -> Result<()> {
++        self.write(
++            &[vec![cmd::SET_AUTOOSEN, enabled as u8]],
++            Checksum::Bit7,
++            SETTLE,
++        )
++    }
++
+     pub fn factory_reset(&mut self) -> Result<()> {
+         self.key_settings_cache = None;
+         self.write(
+@@ -1057,4 +1116,28 @@ mod tests {
+         kb.apply_key_settings(&initial, &initial).unwrap();
+         assert_eq!(kb.get_key_settings().unwrap(), initial);
+     }
++
++    #[test]
++    fn sleep_times_auto_os_and_dual_vid() {
++        assert!(is_supported_vid(0x3151));
++        assert!(is_supported_vid(0x38EE));
++        assert!(!is_supported_vid(0x1234));
++
++        let def = crate::devices::find(2679).unwrap();
++        let mut kb = KeyboardClient::new(Box::new(MockTransport::new(def)));
++        let init_sleep = kb.get_sleep_times().unwrap();
++        assert_eq!(init_sleep.rf_idle, 120);
++        let updated = SleepTimes {
++            bt_idle: 300,
++            rf_idle: 0,
++            bt_deep: 1800,
++            rf_deep: 900,
++        };
++        kb.set_sleep_times(&updated).unwrap();
++        assert_eq!(kb.get_sleep_times().unwrap(), updated);
++
++        assert!(!kb.get_auto_os().unwrap());
++        kb.set_auto_os(true).unwrap();
++        assert!(kb.get_auto_os().unwrap());
++    }
+ }
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index d4401e0..27b59f8 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -15,7 +15,7 @@ use crate::app::{
+ };
+ use crate::devices::VisualKey;
+ use crate::keycodes::{action_description, action_label, palette, PaletteGroup};
+-use crate::protocol::{KeyAction, KeyHe};
++use crate::protocol::{KeyAction, KeyHe, SleepTimes};
+ use crate::actions::*;
+ use crate::theme::{u, Numeric, UI_FONT};
+ use gpui::component::button::{Button, ButtonVariants as _};
+@@ -1754,6 +1754,14 @@ impl AppView {
+         let fn_layers = d.def.fn_layer_count();
+         let (fn_layer, active_fn) = (d.fn_layer, d.options.fn_index);
+         let base_names = d.defaults.clone();
++        let layout_indices: std::collections::HashSet<usize> =
++            d.layout.keys.iter().map(|k| k.index).collect();
++        let extra_slots: Vec<(usize, String)> = base_names
++            .iter()
++            .enumerate()
++            .filter(|(i, a)| a.iter().any(|&v| v != 0) && !layout_indices.contains(i))
++            .map(|(i, a)| (i, crate::devices::extra_slot_label(i, a)))
++            .collect();
+         let shortcuts: Vec<(usize, KeyAction)> = d
+             .layout
+             .keys
+@@ -1885,11 +1893,16 @@ impl AppView {
+                 } else {
+                     action_label(&current)
+                 };
++                let target_name = extra_slots
++                    .iter()
++                    .find(|(i, _)| *i == index)
++                    .map(|(_, l)| l.clone())
++                    .unwrap_or_else(|| action_label(&base_names[index]));
+                 self.card(
+                     format!(
+                         "{} {} → {}",
+                         if layer == 1 { "Fn +" } else { "Remap" },
+-                        action_label(&base_names[index]),
++                        target_name,
+                         what
+                     ),
+                     Some(if tab == RemapTab::Macro {
+@@ -1910,6 +1923,43 @@ impl AppView {
+             .flex_col()
+             .gap(u(16.))
+             .child(self.keyboard_card(Some(controls.into_any_element()), board))
++            .when(!extra_slots.is_empty(), |el| {
++                let pills = div()
++                    .flex()
++                    .flex_wrap()
++                    .gap(u(8.))
++                    .children(extra_slots.iter().map(|(idx, name)| {
++                        let i = *idx;
++                        let cur = map[i];
++                        let modified = cur != defaults[i];
++                        let cur_label = if layer == 1 && cur == [0, 0, 0, 0] {
++                            "Nothing".to_string()
++                        } else {
++                            action_label(&cur)
++                        };
++                        let caption = if modified {
++                            format!("{name}: {cur_label} (MOD)")
++                        } else {
++                            format!("{name}: {cur_label}")
++                        };
++                        let kind = if target == Some(i) {
++                            Btn::Primary
++                        } else {
++                            Btn::Normal
++                        };
++                        self.small_button(("extra", i), caption, kind, true)
++                            .on_click(cx.listener(move |this, _, _, cx| {
++                                this.selection = vec![i];
++                                cx.notify();
++                            }))
++                    }));
++                el.child(self.card(
++                    "Rotary knob & extra controls",
++                    Some("Select a knob rotation, press, or firmware control slot to remap it or bind a macro."),
++                    None,
++                    pills,
++                ))
++            })
+             .when(layer == 1 && fn_layer != active_fn, |el| {
+                 el.child(div().p(u(10.)).rounded(u(8.)).border_1().border_color(t.warn.opacity(0.5)).text_color(t.warn).child(format!(
+                     "You're editing Fn layer {}, but the keyboard is using Fn layer {}. Press Fn + Right Alt to switch.",
+@@ -2235,6 +2285,19 @@ impl AppView {
+         };
+         let fw = d.info.firmware;
+         let o = d.options;
++        let auto_os = d.auto_os;
++        let sleep_times = d.sleep_times;
++        let fmt_secs = |s: u16| -> String {
++            if s == 0 {
++                "Never".into()
++            } else if s < 60 {
++                format!("{s} s")
++            } else if s % 60 == 0 {
++                format!("{} min", s / 60)
++            } else {
++                format!("{}m {}s", s / 60, s % 60)
++            }
++        };
+         let info_row = |label: &'static str, v: String| {
+             div()
+                 .flex()
+@@ -2341,8 +2404,110 @@ impl AppView {
+                         |this, v, _, cx| this.edit_options(|o| o.anti_mistouch = v, cx),
+                         cx,
+                     ),
+-                )),
++                ))
++                .children(auto_os.map(|enabled| {
++                    self.setting_row(
++                        "Auto-detect OS",
++                        "Automatically switch Windows/macOS layout when connected.",
++                        self.toggle(
++                            "auto-os",
++                            enabled,
++                            false,
++                            |this, v, _, cx| this.set_auto_os(v, cx),
++                            cx,
++                        ),
++                    )
++                })),
+         );
++        let wireless_sleep = sleep_times.map(|st| {
++            let idle_presets: Vec<(u16, String)> = vec![
++                (0, "Never".into()),
++                (60, "1m".into()),
++                (120, "2m".into()),
++                (300, "5m".into()),
++                (600, "10m".into()),
++                (1800, "30m".into()),
++            ];
++            let deep_presets: Vec<(u16, String)> = vec![
++                (0, "Never".into()),
++                (300, "5m".into()),
++                (480, "8m".into()),
++                (900, "15m".into()),
++                (1800, "30m".into()),
++                (3600, "60m".into()),
++            ];
++            let timer_row = |id: &'static str,
++                             title: &'static str,
++                             cur: u16,
++                             presets: Vec<(u16, String)>,
++                             on_pick: fn(&mut SleepTimes, u16),
++                             this: &Self,
++                             cx: &mut Cx| {
++                div()
++                    .flex()
++                    .flex_col()
++                    .gap(u(6.))
++                    .child(
++                        div()
++                            .flex()
++                            .justify_between()
++                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
++                            .child(div().numeric().text_color(t.muted).text_size(u(12.)).child(fmt_secs(cur))),
++                    )
++                    .child(div().flex().child(this.segmented(
++                        id,
++                        presets,
++                        Some(cur),
++                        move |this, v, _, cx| this.edit_sleep_times(|s| on_pick(s, v), cx),
++                        cx,
++                    )))
++            };
++            self.card(
++                "Wireless sleep timers",
++                Some("Idle & deep sleep timeouts for 2.4 GHz dongle and Bluetooth modes (0 = Never)."),
++                None,
++                div()
++                    .flex()
++                    .flex_col()
++                    .gap(u(14.))
++                    .child(timer_row(
++                        "sleep-rf-idle",
++                        "2.4 GHz idle sleep",
++                        st.rf_idle,
++                        idle_presets.clone(),
++                        |s, v| s.rf_idle = v,
++                        self,
++                        cx,
++                    ))
++                    .child(timer_row(
++                        "sleep-rf-deep",
++                        "2.4 GHz deep sleep",
++                        st.rf_deep,
++                        deep_presets.clone(),
++                        |s, v| s.rf_deep = v,
++                        self,
++                        cx,
++                    ))
++                    .child(timer_row(
++                        "sleep-bt-idle",
++                        "Bluetooth idle sleep",
++                        st.bt_idle,
++                        idle_presets,
++                        |s, v| s.bt_idle = v,
++                        self,
++                        cx,
++                    ))
++                    .child(timer_row(
++                        "sleep-bt-deep",
++                        "Bluetooth deep sleep",
++                        st.bt_deep,
++                        deep_presets,
++                        |s, v| s.bt_deep = v,
++                        self,
++                        cx,
++                    )),
++            )
++        });
+         let device = self.card(
+             "Device",
+             None,
+@@ -2402,6 +2567,7 @@ impl AppView {
+                     .flex_col()
+                     .gap(u(16.))
+                     .child(keyboard)
++                    .children(wireless_sleep)
+                     .child(profiles),
+             )
+             .child(
+diff --git a/src/ui/tester.rs b/src/ui/tester.rs
+index 97b8b05..44eac9d 100644
+--- a/src/ui/tester.rs
++++ b/src/ui/tester.rs
+@@ -495,6 +495,27 @@ impl AppView {
+                             "Measured interval:",
+                             est.measured_hz.map_or("—".into(), |m| format!("{:.0} µs (≈{m} Hz)", 1e6 / m as f64)),
+                         ))
++                        .child(line(
++                            "Min / Median:",
++                            match (est.min_us, est.median_us) {
++                                (Some(lo), Some(med)) => format!("{lo:.1} µs / {med:.1} µs"),
++                                _ => "—".into(),
++                            },
++                        ))
++                        .child(line(
++                            "P95 / P99 / Max:",
++                            match (est.p95_us, est.p99_us, est.max_us) {
++                                (Some(p95), Some(p99), Some(hi)) => format!("{p95:.1} / {p99:.1} / {hi:.1} µs"),
++                                _ => "—".into(),
++                            },
++                        ))
++                        .child(line(
++                            "Jitter (RMS) · Batching:",
++                            match est.jitter_us {
++                                Some(j) => format!("±{j:.1} µs · {:.0}% same-report", est.same_report_pct),
++                                None => "—".into(),
++                            },
++                        ))
+                         .child(
+                             div()
+                                 .flex()
+diff --git a/src/win.rs b/src/win.rs
+index 5ada33e..0d22ec5 100644
+--- a/src/win.rs
++++ b/src/win.rs
+@@ -196,7 +196,7 @@ pub enum RawEvent {
+ 
+ struct RawSink {
+     sender: async_channel::Sender<RawEvent>,
+-    filter: Option<String>,
++    filters: Vec<String>,
+     us_per_tick: f64,
+     names: Vec<(isize, bool)>,
+ }
+@@ -205,12 +205,13 @@ thread_local! {
+     static RAW: RefCell<Option<RawSink>> = const { RefCell::new(None) };
+ }
+ 
+-unsafe fn device_matches(device: windows_sys::Win32::Foundation::HANDLE, filter: &str) -> bool {
++unsafe fn device_matches(device: windows_sys::Win32::Foundation::HANDLE, filters: &[String]) -> bool {
+     let mut size = 512u32;
+     let mut buf = [0u16; 512];
+     GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, buf.as_mut_ptr().cast(), &mut size);
+     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+-    String::from_utf16_lossy(&buf[..len]).to_uppercase().contains(filter)
++    let name = String::from_utf16_lossy(&buf[..len]).to_uppercase();
++    filters.iter().any(|f| name.contains(f))
+ }
+ 
+ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+@@ -227,14 +228,14 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
+                 RAW.with(|r| {
+                     if let Some(sink) = r.borrow_mut().as_mut() {
+                         let key = header.hDevice as isize;
+-                        let ok = match (&sink.filter, sink.names.iter().find(|(d, _)| *d == key)) {
+-                            (None, _) => true,
+-                            (Some(_), Some(&(_, ok))) => ok,
+-                            (Some(f), None) => {
+-                                let ok = device_matches(header.hDevice, f);
+-                                sink.names.push((key, ok));
+-                                ok
+-                            }
++                        let ok = if sink.filters.is_empty() {
++                            true
++                        } else if let Some(&(_, ok)) = sink.names.iter().find(|(d, _)| *d == key) {
++                            ok
++                        } else {
++                            let ok = device_matches(header.hDevice, &sink.filters);
++                            sink.names.push((key, ok));
++                            ok
+                         };
+                         if ok {
+                             let _ = sink.sender.try_send(RawEvent::Key(ticks as f64 * sink.us_per_tick));
+@@ -247,15 +248,15 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
+     DefWindowProcW(hwnd, msg, wparam, lparam)
+ }
+ 
+-/// Key-change timestamps from Raw Input, for the keyboards whose device path contains
+-/// `filter` (all keyboards when None). Runs on its own thread until dropped.
++/// Key-change timestamps from Raw Input, for the keyboards whose device path contains any of
++/// `filters` (all keyboards when empty). Runs on its own thread until dropped.
+ pub struct RawCapture {
+     _thread: MessageThread,
+ }
+ 
+ impl RawCapture {
+-    pub fn start(filter: Option<&str>, sender: async_channel::Sender<RawEvent>) -> Self {
+-        let filter = filter.map(|f| f.to_uppercase());
++    pub fn start(filters: &[&str], sender: async_channel::Sender<RawEvent>) -> Self {
++        let filters: Vec<String> = filters.iter().map(|f| f.to_uppercase()).collect();
+         let thread = MessageThread::spawn(move || unsafe {
+             let mut freq = 0i64;
+             QueryPerformanceFrequency(&mut freq);
+@@ -276,7 +277,7 @@ impl RawCapture {
+             RAW.with(|r| {
+                 *r.borrow_mut() = Some(RawSink {
+                     sender,
+-                    filter,
++                    filters,
+                     us_per_tick: 1e6 / freq.max(1) as f64,
+                     names: Vec::new(),
+                 })
+@@ -514,7 +515,7 @@ mod tests {
+     #[test]
+     fn raw_capture_starts_and_stops() {
+         let (tx, rx) = async_channel::unbounded();
+-        let capture = RawCapture::start(Some("VID_3151"), tx);
++        let capture = RawCapture::start(&["VID_3151", "VID_38EE"], tx);
+         let first = rx.recv_blocking().unwrap();
+         assert!(matches!(first, RawEvent::Ready));
+         drop(capture);
+-- 
+2.53.0
+

@@ -107,6 +107,17 @@ ADC_SAMPLETIME_LABELS = {
     6: "6 (71.5 cyc)",
 }
 
+SWITCH_NAMES = {
+    0: "Wooting Lekker V1/V2 (4.00 mm)",
+    1: "Wooting Lekker Tikken (4.00 mm)",
+    2: "Gateron Jade (3.30 mm)",
+    3: "Geon Raw HE (3.40 mm)",
+    6: "TTC King / Magneto (3.50 mm)",
+    10: "Gateron Jade Pro (3.40 mm)",
+    28: "Akko Astrolink (3.40 mm — Stock M1 V5 TMR)",
+    33: "Gateron Jade Max (3.50 mm)",
+}
+
 
 def _cmm_to_woot(cmm: int) -> int:
     return 16384 + round(cmm * 4096 / 100)
@@ -186,6 +197,7 @@ class KeyboardClient:
             _, ver = self._rpc(h, 1)
             _, ds = self._rpc(h, 19)
             _, hs = self._rpc(h, 81)
+            _, sc = self._rpc(h, 82, 0)
             _, ap = self._rpc(h, 0xA0)
             _, tach = self._rpc(h, 0xA9)
             _, pr = self._rpc(h, 0xAB)
@@ -222,6 +234,8 @@ class KeyboardClient:
             force_fs = (ds[0] >> 3) & 1 if len(ds) >= 1 else 0
             nkro = 1 - ((ds[0] >> 4) & 1) if len(ds) >= 1 else 1
             gp_mode_str = {0: "xbox", 1: "classic", 2: "off"}.get(usb_mode, "off")
+            sw_type = sc[3] if (len(sc) >= 4 and sc[0] == 0x12 and sc[2] == 0x08) else 28
+            sw_name = SWITCH_NAMES.get(sw_type, f"Switch #{sw_type}")
 
             return {
                 "connected": True,
@@ -235,6 +249,8 @@ class KeyboardClient:
                 "tachyon": bool(tach[0]) if tach else False,
                 "polling_hz": poll_hz,
                 "hs_mode": bool(hs[0]) if hs else True,
+                "switch_type": sw_type,
+                "switch_name": sw_name,
                 "adc_filter_shift": filter_shift,
                 "effective_filter_shift": 0 if (tach and tach[0]) else filter_shift,
                 "device_settings": {
@@ -374,24 +390,30 @@ class KeyboardClient:
 
         return self._with_dev(_work)
 
-    def set_device_settings(self, gamepad_mode: str, nkro: bool = True) -> dict[str, Any]:
+    def set_device_settings(self, gamepad_mode: str, nkro: bool = True, force_fs: bool = False) -> dict[str, Any]:
         mode_map = {"xbox": 0, "classic": 1, "off": 2}
         if gamepad_mode not in mode_map:
             raise ValueError("gamepad_mode must be 'off', 'classic', or 'xbox'")
         usb_mode = mode_map[gamepad_mode]
-        b0 = 0x00 if nkro else 0x10
-        b6 = (usb_mode << 1) | (2 << 3)  # gp_poll = 2 (8kHz)
+        b0 = (0x08 if force_fs else 0x00) | (0x00 if nkro else 0x10)
+        b6 = (usb_mode << 1) | ((1 if force_fs else 2) << 3)
 
         def _work(h: hid.device, _info: dict[str, Any]) -> dict[str, Any]:
             self._send_out_raw(h, 0x07, bytes([b0, 0x00, 0x00, 0x00, 0x11, 0x00, b6]))
             try:
-                self._rpc(h, 25)  # SOFT_RESET -> flushes Flash & reconnects with new PID/descriptor
+                self._rpc(h, 25)  # SOFT_RESET -> flushes Flash & reconnects with new PID/bInterval
             except Exception:
                 pass
-            return {"ok": True, "reconnecting": True, "gamepad_mode": gamepad_mode, "nkro": nkro}
+            return {
+                "ok": True,
+                "reconnecting": True,
+                "gamepad_mode": gamepad_mode,
+                "nkro": nkro,
+                "polling_hz": 1000 if force_fs else 8000,
+            }
 
         res = self._with_dev(_work)
-        time.sleep(1.1)
+        time.sleep(1.3)
         return res
 
     def set_scan_timing(self, col_us_x10: int, mux_us_x10: int, adc_sampletime: int, reset_defaults: bool = False) -> dict[str, Any]:
@@ -653,11 +675,22 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="row">
+      <span>USB Polling Rate (Wootility Synced)</span>
+      <div class="seg" id="pollSeg">
+        <button data-v="8000" onclick="setPolling(8000)">8000 Hz (125 µs)</button>
+        <button data-v="1000" onclick="setPolling(1000)">1000 Hz (1 ms)</button>
+      </div>
+    </div>
+    <div class="row">
       <span>USB Rollover Mode</span>
       <div class="seg" id="nkroSeg">
         <button data-v="1" onclick="setNkro(true)">NKRO</button>
         <button data-v="0" onclick="setNkro(false)">6KRO Boot</button>
       </div>
+    </div>
+    <div class="row">
+      <span>Active Switch Profile</span>
+      <strong id="swName">—</strong>
     </div>
     <div class="row">
       <span>Non-Tachyon ADC Filter (0xAC)</span>
@@ -672,7 +705,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <span>Effective Live ADC Filter</span>
       <strong id="effFilter">—</strong>
     </div>
-    <div class="muted">Note: M1 V5 TMR firmware locks USB 2.0 High-Speed <b>8,000 Hz (125 µs)</b> via <code>CFW_USB_FORCE_8K=1</code>, and Tachyon Mode automatically forces <b>0 (Zero-Filter Raw)</b>.</div>
+    <div class="muted">Note: USB Polling Rate updates the real USB High-Speed endpoint <code>bInterval</code> (1 = 8000 Hz / 4 = 1000 Hz) and stays synced with Wootility Settings. Tachyon Mode forces <b>0 (Zero-Filter Raw)</b>.</div>
   </div>
 
   <!-- Card 2: Profiles, Tachyon & Presets -->
@@ -957,7 +990,9 @@ async function refreshAll() {
     gp.className = "pill " + (s.gamepad_hid_count === 0 ? "ok" : "");
 
     document.querySelectorAll("#gpSeg button").forEach(b => b.classList.toggle("active", b.dataset.v === s.device_settings.gamepad_mode));
+    document.querySelectorAll("#pollSeg button").forEach(b => b.classList.toggle("active", b.dataset.v === String(s.polling_hz)));
     document.querySelectorAll("#nkroSeg button").forEach(b => b.classList.toggle("active", b.dataset.v === (s.device_settings.nkro ? "1" : "0")));
+    document.getElementById("swName").textContent = s.switch_name || "—";
     document.getElementById("filterShift").value = String(s.adc_filter_shift);
     document.getElementById("effFilter").textContent = s.effective_filter_shift === 0
       ? (s.tachyon ? "0 — Zero-Filter Raw (Tachyon Override)" : "0 — Zero-Filter Raw")
@@ -997,14 +1032,34 @@ async function refreshAll() {
 async function setGamepad(mode) {
   try {
     toast("Switching Gamepad Mode -> " + mode.toUpperCase() + " (reconnecting USB)...");
-    await api("/api/device_settings", { gamepad_mode: mode, nkro: curStatus ? curStatus.device_settings.nkro : true });
+    await api("/api/device_settings", {
+      gamepad_mode: mode,
+      nkro: curStatus ? curStatus.device_settings.nkro : true,
+      force_fs: curStatus ? curStatus.device_settings.force_fs : false,
+    });
     await refreshAll();
     toast("Gamepad Mode set to " + mode.toUpperCase() + " and saved to Flash!");
   } catch (e) { toast(e.message, true); }
 }
+async function setPolling(hz) {
+  try {
+    toast("Setting USB Polling Rate to " + hz + " Hz (brief USB reconnect)...");
+    await api("/api/device_settings", {
+      gamepad_mode: curStatus ? curStatus.device_settings.gamepad_mode : "off",
+      nkro: curStatus ? curStatus.device_settings.nkro : true,
+      force_fs: hz <= 1000,
+    });
+    await refreshAll();
+    toast("USB Polling Rate set to " + hz + " Hz and saved to Flash!");
+  } catch (e) { toast(e.message, true); }
+}
 async function setNkro(nkro) {
   try {
-    await api("/api/device_settings", { gamepad_mode: curStatus ? curStatus.device_settings.gamepad_mode : "off", nkro });
+    await api("/api/device_settings", {
+      gamepad_mode: curStatus ? curStatus.device_settings.gamepad_mode : "off",
+      nkro,
+      force_fs: curStatus ? curStatus.device_settings.force_fs : false,
+    });
     await refreshAll();
     toast("Rollover set to " + (nkro ? "NKRO" : "6KRO"));
   } catch (e) { toast(e.message, true); }
@@ -1012,7 +1067,8 @@ async function setNkro(nkro) {
 async function setFilter() {
   try {
     const shift = parseInt(document.getElementById("filterShift").value, 10);
-    await api("/api/polling_filter", { polling_hz: 8000, filter_shift: shift });
+    const hz = curStatus ? curStatus.polling_hz : 8000;
+    await api("/api/polling_filter", { polling_hz: hz, filter_shift: shift });
     await refreshAll();
     toast("Non-Tachyon ADC filter shift set to " + shift + " (click Save All to Flash to persist)");
   } catch (e) { toast(e.message, true); }
@@ -1158,7 +1214,8 @@ def make_handler(client: KeyboardClient):
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             try:
                 if parsed.path == "/api/device_settings":
-                    self._send_json(200, client.set_device_settings(body["gamepad_mode"], bool(body.get("nkro", True))))
+                    self._send_json(200, client.set_device_settings(
+                        body["gamepad_mode"], bool(body.get("nkro", True)), bool(body.get("force_fs", False))))
                 elif parsed.path == "/api/polling_filter":
                     self._send_json(200, client.set_polling_and_filter(int(body.get("polling_hz", 8000)), int(body["filter_shift"])))
                 elif parsed.path == "/api/profile":
@@ -1208,6 +1265,8 @@ def main() -> None:
     p_srv.add_argument("--no-browser", action="store_true")
 
     sub.add_parser("status", help="Print live keyboard status JSON")
+    p_pol = sub.add_parser("polling", help="Set USB polling rate synced with Wootility (8000 | 1000)")
+    p_pol.add_argument("hz", type=int, choices=[1000, 8000])
     p_flt = sub.add_parser("filter", help="Set non-Tachyon ADC filter shift (0..3)")
     p_flt.add_argument("shift", type=int, choices=[0, 1, 2, 3])
     p_gp = sub.add_parser("gamepad", help="Set USB Gamepad mode (off | classic | xbox)")
@@ -1230,8 +1289,15 @@ def main() -> None:
     if args.cmd == "status":
         print(json.dumps(client.get_status(), indent=2))
         return
+    if args.cmd == "polling":
+        cur = client.get_status()
+        print(json.dumps(client.set_device_settings(
+            cur["gamepad_mode"], cur.get("nkro", True), force_fs=(args.hz <= 1000)
+        )))
+        return
     if args.cmd == "filter":
-        print(json.dumps(client.set_polling_and_filter(8000, args.shift)))
+        cur = client.get_status()
+        print(json.dumps(client.set_polling_and_filter(cur.get("polling_hz", 8000), args.shift)))
         return
     if args.cmd == "gamepad":
         print(json.dumps(client.set_device_settings(args.mode)))

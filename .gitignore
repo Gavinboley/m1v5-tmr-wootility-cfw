@@ -5,6 +5,7 @@
 *.d
 *.elf
 *.bin
+!/releases/*.bin
 *.hex
 *.map
 *.lst

@@ -7,7 +7,9 @@ and dot-agi/ry5088-flasher protocol documentation.
 Usage (Windows Python 3 with hidapi):
   python flash_2679.py firmware.bin                   # Dry run (validates image + board)
   python flash_2679.py firmware.bin --yes             # Backup live settings + flash
-  python flash_2679.py --revert-stock --yes           # 1-command revert to stock 2679 v402
+  python flash_2679.py --revert-stock --yes           # Revert to Stock v402 (2.4G + BT)
+  python flash_2679.py --stage1 --yes                 # Flash Stage 1 Raw Turbo (2.4G + BT)
+  python flash_2679.py --stage2 --yes                 # Flash Stage 2 Wootility 80HE 8K CFW
 
 Safety invariants:
   - Enforces dev_id == 2679 (ry5088_m1v5heb_soc_8k_dfn4). Refuses other models.
@@ -45,7 +47,25 @@ DEV_ID = 2679            # MonsGeek M1 V5 TMR (ry5088_m1v5heb_soc_8k_dfn4)
 ATTEMPTS = 3
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-STOCK_2679 = SCRIPT_DIR / "firmware" / "stock_2679_v402" / "firmware_2679_v402.bin"
+REPO_ROOT = SCRIPT_DIR.parent.parent
+
+
+def _resolve_firmware(release_name: str, legacy_rel: str) -> Path:
+    candidates = [
+        REPO_ROOT / "releases" / release_name,
+        SCRIPT_DIR / "releases" / release_name,
+        SCRIPT_DIR / legacy_rel,
+        SCRIPT_DIR / "repos" / "m1v5-tmr-wootility-cfw" / "releases" / release_name,
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    return candidates[0]
+
+
+STOCK_2679 = _resolve_firmware("firmware_2679_v402.bin", "firmware/stock_2679_v402/firmware_2679_v402.bin")
+STAGE1_2679 = _resolve_firmware("firmware_2679_v402_RAW_TURBO.bin", "firmware/stage1_2679_raw_turbo/firmware_2679_v402_RAW_TURBO.bin")
+STAGE2_2679 = _resolve_firmware("m1v5_tmr_2679_cfw_8k.bin", "repos/m1v5-tmr-wootility-cfw/releases/m1v5_tmr_2679_cfw_8k.bin")
 BACKUP_SCRIPT = SCRIPT_DIR / "backup_live_m1v5.py"
 
 
@@ -185,15 +205,27 @@ def transfer(dev, data, chunks, csum):
 def main():
     ap = argparse.ArgumentParser(description="Model-locked flasher for MonsGeek M1 V5 TMR (dev_id=2679)")
     ap.add_argument("image", nargs="?", help="Firmware .bin file (starting at 0x08005000)")
-    ap.add_argument("--revert-stock", action="store_true", help="Flash verified stock firmware_2679_v402.bin")
+    ap.add_argument("--revert-stock", action="store_true", help="Flash verified Stock v402 (full 2.4G + BT)")
+    ap.add_argument("--stage1", action="store_true", help="Flash Stage 1 Raw Turbo (stock v402 + zero-lag raw ADC, keeps 2.4G + BT)")
+    ap.add_argument("--stage2", action="store_true", help="Flash Stage 2 Wootility 80HE 8K CFW (wired USB 2.0 HS 8kHz/1kHz)")
     ap.add_argument("--yes", action="store_true", help="Actually flash (default is read-only dry run)")
     ap.add_argument("--skip-backup", action="store_true", help="Skip automatic live settings backup")
     ap.add_argument("--attempt", type=int, default=1, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    img_path = STOCK_2679 if args.revert_stock else (Path(args.image) if args.image else None)
+    selected = [
+        p for flag, p in [
+            (args.revert_stock, STOCK_2679),
+            (args.stage1, STAGE1_2679),
+            (args.stage2, STAGE2_2679),
+            (bool(args.image), Path(args.image) if args.image else None),
+        ] if flag
+    ]
+    if len(selected) != 1:
+        sys.exit("Specify exactly one target: a firmware .bin path, --revert-stock, --stage1, or --stage2")
+    img_path = selected[0]
     if not img_path or not img_path.exists():
-        sys.exit("Specify a firmware .bin path or --revert-stock")
+        sys.exit(f"Firmware image not found: {img_path}")
 
     data = img_path.read_bytes()
     problems, sp, reset = validate(data)

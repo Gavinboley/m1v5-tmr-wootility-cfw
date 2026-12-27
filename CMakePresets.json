@@ -1,0 +1,151 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "host-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CFW_BUILD_HOST_TESTS": "ON",
+        "CFW_BUILD_FIRMWARE": "OFF",
+        "CFW_BOARD": "fun60pro"
+      }
+    },
+    {
+      "name": "host-debug",
+      "displayName": "Host Debug（主機原生編譯與單元測試）",
+      "inherits": "host-base",
+      "binaryDir": "${sourceDir}/build/host-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "host-release",
+      "displayName": "Host Release（主機原生最佳化建置與測試）",
+      "inherits": "host-base",
+      "binaryDir": "${sourceDir}/build/host-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "arm-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/arm-none-eabi.cmake",
+      "cacheVariables": {
+        "CFW_BUILD_HOST_TESTS": "OFF",
+        "CFW_BUILD_FIRMWARE": "ON",
+        "CFW_BOARD": "fun60pro"
+      }
+    },
+    {
+      "name": "arm-fun60pro-release",
+      "displayName": "ARM FUN60 Pro Release（AT32F405 韌體）",
+      "inherits": "arm-base",
+      "binaryDir": "${sourceDir}/build/arm-fun60pro-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
+    },
+    {
+      "name": "arm-fun60pro-debug",
+      "displayName": "ARM FUN60 Pro Debug（AT32F405 除錯韌體）",
+      "inherits": "arm-base",
+      "binaryDir": "${sourceDir}/build/arm-fun60pro-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "arm-safe-probe",
+      "displayName": "ARM Safe Probe（AT32F405 最小 Auto-Fallback 測試韌體，Clang+LLD）",
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/clang-arm-none-eabi.cmake",
+      "binaryDir": "${sourceDir}/build/arm-safe-probe",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "CFW_BUILD_HOST_TESTS": "OFF",
+        "CFW_BUILD_FIRMWARE": "OFF",
+        "CFW_BUILD_SAFE_PROBE": "ON",
+        "CFW_BOARD": "fun60pro"
+      }
+    },
+    {
+      "name": "arm-fun60pro-clang-release",
+      "displayName": "ARM FUN60 Pro Release（AT32F405 完整韌體，Clang+LLD）",
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/clang-arm-none-eabi.cmake",
+      "binaryDir": "${sourceDir}/build/arm-fun60pro-clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "CFW_BUILD_HOST_TESTS": "OFF",
+        "CFW_BUILD_FIRMWARE": "ON",
+        "CFW_BUILD_SAFE_PROBE": "OFF",
+        "CFW_BOARD": "fun60pro",
+        "CFW_AUTO_FALLBACK_TIMEOUT_MS": "0"
+      }
+    },
+    {
+      "name": "arm-fun60pro-bringup",
+      "displayName": "ARM FUN60 Pro Bring-up（附 20 秒 SysTick 自動回退保護）",
+      "inherits": "arm-fun60pro-clang-release",
+      "binaryDir": "${sourceDir}/build/arm-fun60pro-bringup",
+      "cacheVariables": {
+        "CFW_AUTO_FALLBACK_TIMEOUT_MS": "20000"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "host-debug",
+      "configurePreset": "host-debug"
+    },
+    {
+      "name": "host-release",
+      "configurePreset": "host-release"
+    },
+    {
+      "name": "arm-fun60pro-release",
+      "configurePreset": "arm-fun60pro-release"
+    },
+    {
+      "name": "arm-fun60pro-debug",
+      "configurePreset": "arm-fun60pro-debug"
+    },
+    {
+      "name": "arm-safe-probe",
+      "configurePreset": "arm-safe-probe"
+    },
+    {
+      "name": "arm-fun60pro-clang-release",
+      "configurePreset": "arm-fun60pro-clang-release"
+    },
+    {
+      "name": "arm-fun60pro-bringup",
+      "configurePreset": "arm-fun60pro-bringup"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host-debug",
+      "configurePreset": "host-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "host-release",
+      "configurePreset": "host-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
